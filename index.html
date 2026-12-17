@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://unpkg.com; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>BWS Camera Scanner</title>
+<style>
+*{box-sizing:border-box}body{font:16px Arial,sans-serif;background:#f0f5f2;color:#1f3027;margin:0;padding:20px}
+main{max-width:540px;margin:0 auto;background:#fff;border:1px solid #dce6df;border-radius:18px;padding:22px}
+h1{font-size:25px;margin:0 0 6px;color:#245a40}p{line-height:1.45}#context{color:#57685e}
+#reader{width:100%;min-height:80px;background:#edf2ef;border-radius:10px;overflow:hidden}
+#status{min-height:64px;margin:16px 0;padding:16px;border-radius:10px;background:#edf2ef;font-weight:bold;text-align:center;overflow-wrap:anywhere}
+#status.success{background:#dcefe3;color:#146135}#status.error{background:#fde8e8;color:#9b1c1c}
+button{font:inherit;font-weight:bold;padding:14px;border:0;border-radius:9px;width:100%;margin:6px 0;background:#286348;color:white;cursor:pointer}
+button.secondary{background:#e5eee8;color:#243a2c}button.danger{background:#9d2626}button:disabled{opacity:.48;cursor:default}
+small{color:#54635b;display:block;margin-top:10px;line-height:1.4} [hidden]{display:none!important}
+</style>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+<main>
+<h1>BWS Camera Scanner</h1>
+<p id="context">Connecting to Attendance...</p>
+<div id="reader"></div>
+<div id="status" role="status" aria-live="polite">Waiting for connection</div>
+<button id="start" disabled>Start Camera</button>
+<button id="sound" class="secondary">Enable Sound</button>
+<button id="rescan" class="secondary" disabled>Allow Rescan of Last QR</button>
+<button id="stop" class="danger">Stop Camera / Return to Attendance</button>
+<small id="hint">Keep the original attendance tab open. Wait for confirmation before scanning the next volunteer.</small>
+</main>
+<script>
+"use strict";
+const CHANNEL = "BWS_CAMERA_V1";
+const el = id => document.getElementById(id);
+const fragment = new URLSearchParams(location.hash.slice(1));
+const token = fragment.get("session");
+const parentOrigin = fragment.get("parent");
+const parentWindow = window.opener;
+const testMode = !location.hash && !parentWindow;
+let connected = false, dead = false, running = false, starting = false;
+let scanner = null, pending = 0, sequence = 0, lastRaw = "", cooldown = 0;
+let lastHeard = 0, helloTimer = null, heartbeatTimer = null, replyTimer = null;
+let audio = null;
+
+function status(message, mode="") {
+  el("status").textContent = message;
+  el("status").className = mode;
+}
+function validParent(origin) {
+  try {
+    const u = new URL(origin);
+    return u.origin === origin && u.protocol === "https:" && !u.port &&
+      (u.hostname === "script.google.com" ||
+       u.hostname === "script.googleusercontent.com" ||
+       /^[a-z0-9-]+-script\.googleusercontent\.com$/.test(u.hostname));
+  } catch (_) { return false; }
+}
+function send(type, extra={}) {
+  if (!testMode && parentWindow && !parentWindow.closed && validParent(parentOrigin) &&
+      /^[a-f0-9]{48}$/.test(token || "")) {
+    try { parentWindow.postMessage({channel:CHANNEL, session:token, type, ...extra}, parentOrigin); } catch (_) {}
+  }
+}
+function setButtons() {
+  el("start").disabled = dead || !connected || running || starting;
+  el("rescan").disabled = dead || !running || !!pending || !lastRaw || Date.now() < cooldown;
+}
+function enableSound() {
+  try {
+    audio ||= new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume().then(() => { el("sound").textContent = "Sound Enabled"; }).catch(() => {});
+  } catch (_) {}
+}
+el("sound").addEventListener("click", enableSound);
+function feedback(ok) {
+  try {
+    if (audio && audio.state === "running") {
+      const osc = audio.createOscillator(), gain = audio.createGain();
+      osc.frequency.value = ok ? 880 : 220; gain.gain.value = 0.12;
+      osc.connect(gain); gain.connect(audio.destination);
+      osc.start(); osc.stop(audio.currentTime + (ok ? 0.12 : 0.18));
+    }
+    if (navigator.vibrate) navigator.vibrate(ok ? 90 : [60,60,60]);
+  } catch (_) {}
+}
+async function releaseCamera() {
+  running = false;
+  if (scanner && !starting) {
+    const instance = scanner;
+    scanner = null;
+    try { await instance.stop(); } catch (_) {}
+    try { instance.clear(); } catch (_) {}
+  }
+  setButtons();
+}
+function fail(message) {
+  dead = true;
+  clearInterval(helloTimer); clearInterval(heartbeatTimer); clearTimeout(replyTimer);
+  status(message,"error");
+  feedback(false);
+  releaseCamera();
+}
+function handleScan(raw) {
+  if (dead || !running || pending || Date.now() < cooldown ||
+      typeof raw !== "string" || !raw.trim() || raw.length > 2048 || raw === lastRaw) return;
+  lastRaw = raw;
+  if (testMode) {
+    status("QR detected — test only. Nothing recorded.","success");
+    feedback(true);
+    cooldown = Date.now() + 1600;
+    setButtons(); setTimeout(setButtons,1600);
+    return;
+  }
+  pending = ++sequence;
+  setButtons();
+  status("Recording… wait for confirmation.");
+  send("SCAN",{seq:pending,raw});
+  replyTimer = setTimeout(() => {
+    fail("No confirmation received. Return to Attendance and verify the record before retrying. Do not assume the save failed.");
+  },60000);
+}
+el("rescan").addEventListener("click", () => {
+  if (dead || pending || !running || Date.now() < cooldown) return;
+  lastRaw = "";
+  status("Ready to rescan. Duplicate checks still apply.");
+  setButtons();
+});
+el("start").addEventListener("click", async () => {
+  if (!connected || dead || starting || running) return;
+  enableSound();
+  starting = true; setButtons();
+  status("Starting camera…");
+  try {
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+      throw new Error("Camera requires a secure HTTPS page and a supported browser.");
+    if (typeof Html5Qrcode === "undefined") throw new Error("QR library could not load. Check your network.");
+    scanner = new Html5Qrcode("reader",{formatsToSupport:[Html5QrcodeSupportedFormats.QR_CODE]});
+    await scanner.start({facingMode:"environment"},{fps:10,qrbox:(w,h)=>{
+      const side = Math.min(250,Math.floor(Math.min(w,h)*0.75)); return {width:side,height:side};
+    }},handleScan,()=>{});
+    starting = false;
+    if (dead) { await releaseCamera(); return; }
+    running = true;
+    status(testMode ? "Ready — scan a test QR only" : "Ready — scan volunteer QR");
+  } catch (err) {
+    starting = false;
+    await releaseCamera();
+    status("Camera error: " + (err?.message || String(err)) + ". Check camera permission and try again.","error");
+  }
+  setButtons();
+});
+function end() {
+  dead = true;
+  clearInterval(helloTimer); clearInterval(heartbeatTimer); clearTimeout(replyTimer);
+  send("BYE");
+  releaseCamera();
+}
+el("stop").addEventListener("click", async () => {
+  end();
+  status(pending ? "Camera stopped. Verify the pending attendance result in the original tab." :
+    "Camera stopped. Return to your original Attendance tab.");
+  try { window.close(); } catch (_) {}
+});
+window.addEventListener("pagehide",end);
+window.addEventListener("message", event => {
+  const m = event.data;
+  if (testMode || dead || event.source !== parentWindow || event.origin !== parentOrigin ||
+      !m || typeof m !== "object" || m.channel !== CHANNEL || m.session !== token) return;
+  if (m.type === "INIT" && !connected &&
+      typeof m.event === "string" && m.event.length <= 100 && ["IN","OUT"].includes(m.action)) {
+    connected = true; lastHeard = Date.now(); clearInterval(helloTimer);
+    el("context").textContent = "Event " + m.event + " · " + (m.action==="IN" ? "Check In" : "Check Out");
+    status("Connected. Tap Start Camera.");
+    setButtons();
+  } else if (m.type === "PONG" && connected) {
+    lastHeard = Date.now();
+  } else if (m.type === "RESULT" && connected && pending && m.seq === pending &&
+      typeof m.ok === "boolean" && typeof m.fatal === "boolean" &&
+      typeof m.status === "string" && m.status.length <= 250) {
+    lastHeard = Date.now(); clearTimeout(replyTimer);
+    pending = 0;
+    if (m.fatal) { fail(m.status); return; }
+    status(m.status,m.ok?"success":"error");
+    feedback(m.ok);
+    cooldown = Date.now()+1600;
+    setButtons(); setTimeout(setButtons,1600);
+  } else if (m.type === "STOP") {
+    dead = true; clearInterval(helloTimer); clearInterval(heartbeatTimer); clearTimeout(replyTimer);
+    releaseCamera();
+    status("Attendance session closed. Return to Attendance.");
+  }
+});
+if (window.top !== window.self) {
+  fail("Open the camera page directly in a browser tab, not inside an iframe.");
+} else if (testMode) {
+  connected = true;
+  el("context").textContent = "Standalone camera test · no attendance connection";
+  el("hint").textContent = "Scan a non-personal test QR. No QR text is displayed, stored or transmitted in test mode.";
+  el("stop").textContent = "Stop Camera";
+  status("Tap Start Camera to test your device.");
+  setButtons();
+} else if (!validParent(parentOrigin) || !/^[a-f0-9]{48}$/.test(token || "") || !parentWindow) {
+  fail("No valid Attendance session. Return to the original Attendance tab and open the camera again.");
+} else {
+  // Erase the per-window linking data from the visible address/history after reading it.
+  try { history.replaceState(null,"",location.pathname+location.search); } catch (_) {}
+  send("HELLO");
+  const launched = Date.now();
+  helloTimer = setInterval(() => {
+    if (connected || dead) { clearInterval(helloTimer); return; }
+    if (Date.now()-launched > 45000 || parentWindow.closed) {
+      fail("Connection failed. Return to Attendance and reopen the camera. Keep both tabs open.");
+      return;
+    }
+    send("HELLO");
+  },1500);
+  heartbeatTimer = setInterval(() => {
+    if (!connected || dead) return;
+    if (parentWindow.closed || Date.now()-lastHeard > 90000) {
+      fail("Attendance tab disconnected or suspended. Return to Attendance and reconnect; verify any pending scan.");
+    } else send("PING");
+  },5000);
+}
+</script>
+</body>
+</html>
